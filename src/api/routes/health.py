@@ -17,6 +17,11 @@ class HealthResponse(BaseModel):
     timestamp: str
     llm_provider: str
     collection: str
+    uptime_seconds: float
+
+
+import time as _time
+_BOOT_TS = _time.monotonic()
 
 
 @router.get(
@@ -24,7 +29,7 @@ class HealthResponse(BaseModel):
     response_model=HealthResponse,
     summary="Health check",
     description=(
-        "Liveness probe. Returns 200 with server status. "
+        "Liveness probe. Returns 200 with server status and process uptime. "
         "Must respond in under 100ms at all times."
     ),
 )
@@ -35,4 +40,5 @@ async def health_check() -> HealthResponse:
         timestamp=datetime.now(timezone.utc).isoformat(),
         llm_provider=settings.LLM_PROVIDER,
         collection=settings.CHROMA_COLLECTION_NAME,
+        uptime_seconds=round(_time.monotonic() - _BOOT_TS, 3),
     )

@@ -108,3 +108,8 @@ Stage 3 → Full RAG + LLM pipeline
 Stage 5 → FHIR compliance endpoints
 
 Stage 6 → Benchmarking and performance reporting
+
+📈 Observability
+- Health endpoint now reports process uptime_seconds.
+- Diagnosis responses include request_id and generated_at for traceability.
+- Logs are written to mediassist.log with structured JSON fields.

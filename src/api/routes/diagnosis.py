@@ -30,6 +30,8 @@ class DiagnosisResult(BaseModel):
     diagnoses: List[Diagnosis]
     followUps: List[str]
     recommendedTests: List[dict]
+    request_id: Optional[str] = None
+    generated_at: Optional[str] = None
 
 
 class RetrieveRequest(BaseModel):
@@ -121,11 +123,15 @@ async def generate_diagnosis(request: GenerateRequest) -> DiagnosisResult:
 
     logger.info(f"Generated diagnosis for symptoms: {request.symptoms[:50]}...")
 
+    import uuid
     return DiagnosisResult(
         diagnoses=diagnoses,
         followUps=diagnosis_response.follow_up_questions,
         recommendedTests=[
             {"test": "mRDT", "rationale": "STG recommends mRDT for suspected malaria"},
-            {"test": "Blood culture", "rationale": "To rule out bacterial infections like typhoid"}
-        ]  # Add some basic recommended tests
+            {"test": "Blood culture", "rationale": "To rule out bacterial infections like typhoid"},
+            {"test": "CBC", "rationale": "Baseline labs"},
+        ],
+        request_id=str(uuid.uuid4()),
+        generated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
