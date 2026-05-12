@@ -2,17 +2,50 @@
 from __future__ import annotations
 
 import time
-from typing import AsyncGenerator
+from typing import AsyncGenerator, List
 
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 
+from role3.main import run_mediassist_pipeline
+from role3.parser import FALLBACK_RESPONSE
 from src.core.exceptions import EmptySymptomsError
 from src.core.logger import logger
+from src.llm_bridge.role3_adapter import role3_to_backend
 from src.schemas.diagnosis import DiagnosisItem, DiagnosticResponse, EvidenceItem
 from src.schemas.query import QueryRequest
 
 router = APIRouter()
+
+
+# Placeholder STG corpus used until Willard's retrieval pipeline (Role 2)
+# is wired in. The Auditor in Role 3 verifies that LLM-quoted evidence
+# appears in these chunks, so they must be real STG text — not lorem ipsum.
+_STG_PLACEHOLDER_CHUNKS: List[str] = [
+    "Tanzania STG 2017 — Chapter 3: Malaria. Uncomplicated malaria presents "
+    "with fever, chills, headache, and malaise. Diagnosis must be confirmed "
+    "parasitologically before treatment using mRDT or microscopy. First-line "
+    "treatment for uncomplicated P. falciparum malaria is artemether-lumefantrine.",
+    "Tanzania STG 2017 — Chapter 5: Bacterial Infections. Typhoid fever "
+    "presents with high-grade fever, headache, abdominal discomfort, and "
+    "relative bradycardia. Blood culture is the gold standard for diagnosis; "
+    "Widal test has limited specificity in endemic areas.",
+    "Tanzania STG 2017 — Chapter 8: Respiratory Infections. Viral upper "
+    "respiratory tract infections (URTI) present with low-grade fever, "
+    "headache, sore throat, and general malaise. Treatment is supportive; "
+    "antibiotics are not indicated unless bacterial superinfection is suspected.",
+]
+
+
+def _retrieve_chunks(symptoms: str) -> List[str]:
+    """
+    Placeholder retriever.
+
+    TODO (Role 2 — Willard): replace with the real ChromaDB + BM25 hybrid
+    retrieval call. Signature must remain `(symptoms: str) -> List[str]`
+    so that swapping the implementation is the only change needed.
+    """
+    return _STG_PLACEHOLDER_CHUNKS
 
 
 def _build_stub_response(symptoms: str, total_ms: int) -> DiagnosticResponse:
@@ -114,7 +147,6 @@ def _build_stub_response(symptoms: str, total_ms: int) -> DiagnosticResponse:
 async def query_diagnose(request: QueryRequest) -> DiagnosticResponse:
     t_start = time.perf_counter()
 
-    # Guard: catch empty/whitespace symptoms before hitting the pipeline
     if not request.symptoms.strip():
         raise EmptySymptomsError()
 
@@ -123,17 +155,39 @@ async def query_diagnose(request: QueryRequest) -> DiagnosticResponse:
         f"age={request.patient_age}  gender={request.gender}"
     )
 
-    # ── STAGE 1: stub response ─────────────────────────────────────────────
-    # TODO Stage 3: replace stub with real pipeline
-    #   chunks   = await retrieve_chunks(request.symptoms)
-    #   response = await run_pipeline(request, chunks)
-    #   response = check_response(response)
-    #   return response
+    # ── Stage 3: real Role 3 pipeline ──────────────────────────────────────
+    t_retrieval = time.perf_counter()
+    chunks = _retrieve_chunks(request.symptoms)
+    retrieval_ms = int((time.perf_counter() - t_retrieval) * 1000)
+
+    t_llm = time.perf_counter()
+    # The pipeline contracts to never raise, but provider construction
+    # (missing OPENAI_API_KEY, etc.) can raise before its internal try/except
+    # is reached. Catch broadly here so the backend always returns a
+    # structured response — the patient-safety property holds at the API
+    # boundary even if upstream contracts slip.
+    try:
+        pipeline_response = run_mediassist_pipeline(request.symptoms, chunks)
+    except Exception as exc:
+        logger.error(
+            f"Role 3 pipeline raised {type(exc).__name__}: {exc} — "
+            "returning FALLBACK_RESPONSE"
+        )
+        pipeline_response = FALLBACK_RESPONSE
+    llm_ms = int((time.perf_counter() - t_llm) * 1000)
 
     total_ms = int((time.perf_counter() - t_start) * 1000)
-    response = _build_stub_response(request.symptoms, total_ms)
+    response = role3_to_backend(
+        pipeline_response,
+        retrieval_ms=retrieval_ms,
+        llm_ms=llm_ms,
+        total_ms=total_ms,
+    )
 
-    logger.info(f"POST /query  completed  total_ms={total_ms}")
+    logger.info(
+        f"POST /query  completed  retrieval_ms={retrieval_ms}  "
+        f"llm_ms={llm_ms}  total_ms={total_ms}"
+    )
     return response
 
 
@@ -151,19 +205,30 @@ async def query_stream(request: QueryRequest) -> StreamingResponse:
     if not request.symptoms.strip():
         raise EmptySymptomsError()
 
-    async def _stub_stream() -> AsyncGenerator[str, None]:
+    async def _pipeline_stream() -> AsyncGenerator[str, None]:
         """
-        Stub SSE stream — yields one data event then [DONE].
-        Stage 3 replaces this with the real Ollama/OpenAI token stream.
+        Stream the Role 3 pipeline result as a single SSE event followed
+        by [DONE]. Role 3's pipeline is not token-streaming; if Jesca's UI
+        needs incremental rendering it should consume /query instead and
+        progressively reveal locally.
         """
-        import json
-        stub = _build_stub_response(request.symptoms, total_ms=0)
-        payload = stub.model_dump_json()
-        yield f"data: {payload}\n\n"
+        t0 = time.perf_counter()
+        chunks = _retrieve_chunks(request.symptoms)
+        try:
+            pipeline_response = run_mediassist_pipeline(request.symptoms, chunks)
+        except Exception as exc:
+            logger.error(
+                f"Role 3 pipeline raised {type(exc).__name__}: {exc} — "
+                "streaming FALLBACK_RESPONSE"
+            )
+            pipeline_response = FALLBACK_RESPONSE
+        total_ms = int((time.perf_counter() - t0) * 1000)
+        adapted = role3_to_backend(pipeline_response, total_ms=total_ms)
+        yield f"data: {adapted.model_dump_json()}\n\n"
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
-        _stub_stream(),
+        _pipeline_stream(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
